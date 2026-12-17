@@ -67,3 +67,42 @@ test("parseScoreString", () => {
   assert.deepEqual(parseScoreString("3r"), { score: 3, nr: false, tag: "r" });
   assert.equal(parseScoreString(""), null);
 });
+
+import { rawPoints } from "../src/scoring.js";
+
+function blank() {
+  return { responses: {}, cs: {}, ms: {} };
+}
+
+test("skipped modules count as perfect (10) and are flagged", () => {
+  const s = blank();
+  s.skipped = { swc: true, sc: true, rep: true, read: true, pn: true, cs: true, ms: true };
+  const { measures, flags, skipped } = computeSummary(s);
+  for (const v of Object.values(measures)) assert.ok(Math.abs(v - 10) < 1e-9);
+  assert.ok(flags.includes("skipped-modules"));
+  assert.equal(skipped.length, 7);
+});
+
+test("skipping one module leaves the others unscored until answered", () => {
+  const s = blank();
+  s.skipped = { swc: true };
+  const { measures } = computeSummary(s);
+  assert.equal(measures.WC, 10);
+  assert.equal(measures.SC, null);
+  assert.equal(measures.QAB, null);
+});
+
+test("un-answering an item (score null) makes the measure incomplete again", () => {
+  const s = blank();
+  for (let i = 1; i <= 8; i++) s.responses[`swc${i}`] = { score: 4 };
+  assert.equal(computeSummary(s).measures.WC, 10);
+  s.responses.swc3 = { score: null };
+  assert.equal(computeSummary(s).measures.WC, null);
+});
+
+test("rawPoints reports points out of the maximum", () => {
+  const s = blank();
+  for (let i = 1; i <= 8; i++) s.responses[`swc${i}`] = { score: i === 1 ? 3 : 4 };
+  assert.deepEqual(rawPoints(s).WC, { got: 31, max: 32 });
+  assert.equal(rawPoints(s).SC, null);
+});
