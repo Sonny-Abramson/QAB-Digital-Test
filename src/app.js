@@ -1,4 +1,5 @@
-import { computeSummary, SCORING_VERSION, APHASIA_CUTOFF, CS_FEATURES } from "./scoring.js";
+import { computeSummary, rawPoints, SCORING_VERSION, APHASIA_CUTOFF, CS_FEATURES } from "./scoring.js";
+import { toCSV, sessionsFromCSV } from "./csv.js";
 import * as I from "./items.js";
 import * as db from "./db.js";
 
@@ -17,7 +18,7 @@ function h(tag, attrs, ...kids) {
     else if (v === true) el.setAttribute(k, "");
     else el.setAttribute(k, v);
   }
-  for (const kid of kids.flat()) {
+  for (const kid of kids.flat(Infinity)) {
     if (kid == null || kid === false) continue;
     el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
   }
@@ -36,6 +37,9 @@ const state = {
   step: 0,
   participant: null, // participant id for history view
   persistent: true,
+  storageProtected: null,
+  backedUp: {},
+  sel: new Set(),
   lastBackup: null,
   notice: null,
 };
@@ -51,7 +55,7 @@ function newSession(meta) {
     id: db.newId(), createdAt: new Date().toISOString(), status: "in-progress",
     participant: meta.participant, examiner: meta.examiner, location: meta.location,
     date: meta.date, time: meta.time, form: meta.form, sessionNo: meta.sessionNo, scoredBy: "",
-    skipLoc: false, loc: {}, orient: {}, responses: {}, cs: {}, csNotPossible: {}, csInfo: { topic: "", sample: "", pic1: "", pic2: "" },
+    skipLoc: false, skipped: {}, loc: {}, orient: {}, responses: {}, cs: {}, csNotPossible: {}, csInfo: { topic: "", sample: "", pic1: "", pic2: "" },
     ms: {}, msNotes: {}, notes: "", log: [{ t: new Date().toISOString(), a: "created" }],
     scoringVersion: SCORING_VERSION, appVersion: APP_VERSION,
   };
@@ -116,11 +120,6 @@ function showImage(key) {
   overlay.replaceChildren(h("img", { src: cardSrc(key), alt: "stimulus card" }), h("div", { class: "ov-hint" }, "Tap anywhere or press Esc to close"));
   overlay.hidden = false;
 }
-function showReading(form) {
-  const items = form.read.map((x) => h("div", {}, x.target));
-  overlay.replaceChildren(h("div", { class: "reading" }, items), h("div", { class: "ov-hint" }, "Tap anywhere or press Esc to close"));
-  overlay.hidden = false;
-}
 overlay.addEventListener("click", closeOverlay);
 
 // ---------------------------------------------------------------- HOME
@@ -172,22 +171,26 @@ function viewHome() {
       h("div", { class: "row" }, h("button", { class: "primary", onclick: create }, "Start session"))),
     h("section", { class: "card" }, h("h2", {}, "Participants and sessions"),
       groups.length ? h("table", { class: "tbl" },
-        h("thead", {}, h("tr", {}, ["Participant", "Sessions", "Last", "QAB overall (latest)", ""].map((t) => h("th", {}, t)))),
+        h("thead", {}, h("tr", {}, h("th", {}, ""), ["Participant", "Sessions", "Last", "QAB overall (latest)", ""].map((t) => h("th", {}, t)))),
         h("tbody", {}, groups.map((p) => {
           const ss = state.sessions.filter((s) => s.participant === p).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
           const last = ss[ss.length - 1];
           const q = computeSummary(last).measures.QAB;
-          return h("tr", {}, h("td", {}, p), h("td", {}, ss.length), h("td", {}, last.date), h("td", {}, fmt(q)),
+          const on = ss.every((x) => state.sel.has(x.id));
+          return h("tr", {}, h("td", {}, h("input", { type: "checkbox", checked: on, "aria-label": `Select all sessions for ${p}`, onchange: (e) => { ss.forEach((x) => (e.target.checked ? state.sel.add(x.id) : state.sel.delete(x.id))); render(); } })),
+            h("td", {}, p), h("td", {}, ss.length), h("td", {}, last.date), h("td", {}, fmt(q), h("small", {}, " / 10")),
             h("td", {}, h("button", { onclick: () => go("participant", { participant: p }) }, "Open")));
         }))) : h("p", { class: "muted" }, "No sessions yet.")),
     h("section", { class: "card" }, h("h2", {}, "Backup and data"),
-      h("p", { class: "muted" }, "There is no sync. Export a backup regularly; browsers can clear local storage. Importing merges sessions by id."),
+      h("p", { class: "muted" }, "There is no sync. Backups are CSV files that can be re-imported here. Tick participants or sessions above to export just those; importing merges by session id (the newer edit wins)."),
       h("div", { class: "row wrap" },
-        h("button", { onclick: exportAllJSON }, "Export backup (JSON)"),
-        h("button", { onclick: exportCSV }, "Export all (CSV)"),
-        h("label", { class: "btn" }, "Import backup…", h("input", { type: "file", accept: ".json,application/json", hidden: true, onchange: importJSON })),
+        h("button", { disabled: !state.sel.size, onclick: () => exportSessions(state.sessions.filter((x) => state.sel.has(x.id))) }, `Export selected (${state.sessions.filter((x) => state.sel.has(x.id)).length})`),
+        h("button", { onclick: () => exportSessions(state.sessions, `qab-backup-${today()}.csv`) }, "Export all (CSV)"),
+        h("label", { class: "btn" }, "Import backup (CSV)…", h("input", { type: "file", hidden: true, onchange: importFile })),
         h("button", { class: "danger", onclick: wipe }, "Erase all data")),
-      h("p", { class: "muted small" }, state.lastBackup ? `Last backup: ${new Date(state.lastBackup).toLocaleString()}` : "No backup made yet.")),
+      h("p", { class: "muted small" }, state.lastBackup ? `Last backup: ${new Date(state.lastBackup).toLocaleString()}` : "No backup made yet."),
+      h("p", { class: "muted small" }, storageLine()),
+      aboutScoring()),
     h("footer", { class: "foot" },
       "QAB: Wilson SM, Eriksson DK, Schneck SM, Lucanie JM (2018). A quick aphasia battery for efficient, reliable, and multidimensional assessment of language function. PLOS ONE 13(2):e0192773. CC BY. ",
       "Clinical-research tool; scores are not a diagnosis. ", `App ${APP_VERSION}, scoring ${SCORING_VERSION}.`));
@@ -196,28 +199,41 @@ function viewHome() {
 function backupOverdue() {
   if (!state.sessions.length) return null;
   if (!state.lastBackup) return "You have sessions but no backup yet. Export a backup so a cleared browser doesn't lose them.";
-  const days = (Date.now() - new Date(state.lastBackup)) / 864e5;
-  const newer = state.sessions.some((s) => s.updatedAt && s.updatedAt > state.lastBackup);
-  if (days > 14 && newer) return `Last backup was ${Math.floor(days)} days ago and sessions have changed since.`;
-  return null;
+  const dirty = state.sessions.filter((x) => { const b = state.backedUp[x.id]; return !b || (x.updatedAt && x.updatedAt > b); });
+  if (!dirty.length) return null;
+  const oldest = Math.min(...dirty.map((x) => new Date(x.updatedAt || x.createdAt).getTime()));
+  const days = (Date.now() - oldest) / 864e5;
+  return days > 7 ? `${dirty.length} session${dirty.length > 1 ? "s have" : " has"} not been backed up since ${days > 14 ? "more than two weeks ago" : "last week"}. Export a backup.` : null;
 }
 
 // ---------------------------------------------------------------- PARTICIPANT HISTORY
+const RAWFMT = { WC: "WC", SC: "SC", Rep: "Rep", Read: "Read", SMP: "SMP" };
 function viewParticipant() {
   const ss = state.sessions.filter((s) => s.participant === state.participant).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
   const sums = ss.map((s) => computeSummary(s).measures);
+  const raws = ss.map((s) => rawPoints(s));
+  const allOn = ss.length && ss.every((s) => state.sel.has(s.id));
+  const nSel = ss.filter((s) => state.sel.has(s.id)).length;
   return h("div", { class: "page" },
     h("header", { class: "top" }, h("button", { class: "link", onclick: () => go("home") }, "← All participants"), h("h1", {}, `Participant ${state.participant}`)),
     h("section", { class: "card" }, h("h2", {}, "Trend: QAB overall"), sparkline(sums.map((m) => m.QAB), ss.map((s) => s.date))),
     h("section", { class: "card scroll" }, h("h2", {}, "Sessions"),
+      h("p", { class: "muted small" }, "Scores are out of 10. Raw item points are shown under the subtests that have them (word comp. /32, sentence comp. /48, repetition and reading /24, apraxia /4). Skipped modules count as 10."),
+      h("div", { class: "row wrap" },
+        h("button", { disabled: !nSel, onclick: () => exportSessions(ss.filter((s) => state.sel.has(s.id))) }, `Export selected (${nSel})`),
+        h("button", { onclick: () => exportSessions(ss, `qab-${state.participant}-${today()}.csv`) }, "Export all for this participant")),
       h("table", { class: "tbl" },
-        h("thead", {}, h("tr", {}, ["Date", "Form", "Status", ...I.MEASURES.map((m) => m[0]), ""].map((t) => h("th", {}, t)))),
-        h("tbody", {}, ss.map((s, i) => h("tr", {}, h("td", {}, s.date), h("td", {}, s.form), h("td", {}, s.status),
-          I.MEASURES.map(([k]) => h("td", {}, fmt(sums[i][k]))),
+        h("thead", {}, h("tr", {}, h("th", {}, h("input", { type: "checkbox", checked: !!allOn, "aria-label": "Select all", onchange: (e) => { ss.forEach((s) => (e.target.checked ? state.sel.add(s.id) : state.sel.delete(s.id))); render(); } })),
+          ["Date", "Form", "Status", ...I.MEASURES.map((m) => `${m[0]} /10`), ""].map((t) => h("th", {}, t)))),
+        h("tbody", {}, ss.map((s, i) => h("tr", {},
+          h("td", {}, h("input", { type: "checkbox", checked: state.sel.has(s.id), "aria-label": "Select session", onchange: (e) => { e.target.checked ? state.sel.add(s.id) : state.sel.delete(s.id); render(); } })),
+          h("td", {}, s.date), h("td", {}, s.form), h("td", {}, s.status, MODULES_SKIPPED(s)),
+          I.MEASURES.map(([k]) => h("td", {}, fmt(sums[i][k]), RAWFMT[k] && raws[i][k] ? h("div", { class: "raw" }, `${raws[i][k].got}/${raws[i][k].max}`) : null)),
           h("td", { class: "nowrap" },
             h("button", { onclick: () => { state.S = s; state.step = s.status === "complete" ? 9 : 1; go("session"); } }, s.status === "complete" ? "View" : "Resume"),
-            h("button", { class: "danger", onclick: async () => { if (confirm("Permanently delete this session?")) { await db.deleteSession(s.id); state.sessions = state.sessions.filter((x) => x.id !== s.id); state.sessions.some((x) => x.participant === state.participant) ? render() : go("home"); } } }, "Delete"))))))));
+            h("button", { class: "danger", onclick: async () => { if (confirm("Permanently delete this session?")) { await db.deleteSession(s.id); state.sel.delete(s.id); state.sessions = state.sessions.filter((x) => x.id !== s.id); state.sessions.some((x) => x.participant === state.participant) ? render() : go("home"); } } }, "Delete"))))))));
 }
+const MODULES_SKIPPED = (s) => { const n = Object.keys(s.skipped || {}).filter((k) => s.skipped[k]).length; return n ? h("div", { class: "raw" }, `${n} module${n > 1 ? "s" : ""} skipped`) : null; };
 
 function sparkline(vals, labels) {
   const pts = vals.map((v, i) => ({ v, i })).filter((p) => p.v != null);
@@ -251,7 +267,7 @@ function viewSession() {
     h("nav", { class: "steps" }, STEPS.map(([k, label], i) => {
       const p = prog[k];
       return h("button", { class: "step" + (i === state.step ? " on" : "") + (p && p.done === p.total ? " done" : ""), onclick: () => { state.step = i; go("session"); } },
-        label, p ? h("small", {}, ` ${p.done}/${p.total}`) : null);
+        label, p ? h("small", {}, p.skipped ? " skipped" : ` ${p.done}/${p.total}`) : null);
     })),
     body,
     h("div", { class: "pager" },
@@ -261,16 +277,18 @@ function viewSession() {
 
 function progress(S, form) {
   const cnt = (ids) => ({ total: ids.length, done: ids.filter((id) => S.responses[id] && S.responses[id].score != null).length });
-  return {
+  const raw = {
     loc: S.skipLoc ? { total: 1, done: 1 } : { total: 8, done: I.LOC.filter((x) => S.loc[x.id]?.score != null).length },
     cs: { total: 10, done: CS_FEATURES.filter((k) => S.cs[k] != null).length },
     swc: cnt(form.swc.map((x) => x.id)), sc: cnt(form.sc.map((x) => x.id)), pn: cnt(form.pn.map((x) => x.id)),
     rep: cnt(form.rep.map((x) => x.id)), read: cnt(form.read.map((x) => x.id)),
     ms: { total: 2, done: ["dysarthria", "apraxia"].filter((k) => S.ms[k] != null).length },
   };
+  for (const k of Object.keys(raw)) if (S.skipped && S.skipped[k]) raw[k] = { total: 1, done: 1, skipped: true };
+  return raw;
 }
 
-// score button group
+// score button group. Clicking the selected value again un-answers it (onPick(null)).
 function scoreButtons(values, current, onPick, { nr = false, nrOn = false, onNR } = {}) {
   const wrap = h("div", { class: "btns" });
   const paint = () => {
@@ -279,8 +297,18 @@ function scoreButtons(values, current, onPick, { nr = false, nrOn = false, onNR 
       b.classList.toggle("sel", v === "nr" ? nrOn : (!nrOn && current != null && String(current) === v));
     });
   };
-  for (const v of values) wrap.append(h("button", { "data-v": v, class: "sc", onclick: () => { current = v; nrOn = false; onPick(v); paint(); } }, v));
-  if (nr) wrap.append(h("button", { "data-v": "nr", class: "sc nr", title: "No response within 6 seconds", onclick: () => { current = 0; nrOn = true; onNR(); paint(); } }, "NR"));
+  const clear = () => { current = null; nrOn = false; onPick(null); paint(); };
+  for (const v of values) wrap.append(h("button", { "data-v": v, class: "sc", onclick: () => { if (!nrOn && current != null && String(current) === String(v)) return clear(); current = v; nrOn = false; onPick(v); paint(); } }, v));
+  if (nr) wrap.append(h("button", { "data-v": "nr", class: "sc nr", title: "No response within 6 seconds", onclick: () => { if (nrOn) return clear(); current = 0; nrOn = true; onNR(); paint(); } }, "NR"));
+  paint();
+  return wrap;
+}
+
+// 0-4 anchored rating buttons for a bag[key]; clicking the selected one clears it.
+function ratingButtons(bag, key, labels, titles = labels) {
+  const wrap = h("div", { class: "btns anchored" });
+  const paint = () => [...wrap.children].forEach((b, i) => b.classList.toggle("sel", bag[key] === i));
+  [0, 1, 2, 3, 4].forEach((v) => wrap.append(h("button", { class: "sc", title: titles[v], onclick: () => { if (bag[key] === v) delete bag[key]; else bag[key] = v; paint(); touch(); } }, h("b", {}, v), h("small", {}, labels[v]))));
   paint();
   return wrap;
 }
@@ -289,11 +317,12 @@ function noteInput(S, bag, id, field, placeholder, cls = "txt") {
   return h("input", { type: "text", class: cls, placeholder, value: (bag[id] && bag[id][field]) || "", onchange: (e) => { (bag[id] ||= {})[field] = e.target.value; touch(); } });
 }
 
-function itemRow(S, it, values, { hint, cardBtn } = {}) {
+function itemRow(S, it, values, { hint, cardBtn, thumb } = {}) {
   const r = (S.responses[it.id] ||= {});
   const tagSel = h("select", { class: "tag", onchange: (e) => { r.tag = e.target.value; touch(); } },
     I.TAGS.map(([v, l]) => h("option", { value: v, selected: (r.tag || "") === v }, l)));
-  return h("div", { class: "item" },
+  return h("div", { class: "item" + (thumb ? " withthumb" : "") },
+    thumb || null,
     h("div", { class: "il" }, h("div", { class: "lab" }, it.label, cardBtn), hint ? h("div", { class: "hint" }, hint) : null),
     scoreButtons(values, r.score, (v) => { r.score = v; r.nr = false; touch(); refreshTabs(); }, { nr: true, nrOn: !!r.nr, onNR: () => { r.score = 0; r.nr = true; touch(); refreshTabs(); } }),
     h("div", { class: "ir" }, noteInput(S, S.responses, it.id, "text", "response / transcript"), tagSel));
@@ -303,6 +332,26 @@ function refreshTabs() { /* step badges update on next navigation; keeps scroll 
 function sectionShell(title, rubric, extra, ...items) {
   return h("section", { class: "card" }, h("h2", {}, title), rubric ? h("p", { class: "rubric" }, rubric) : null, extra, ...items);
 }
+const MOD_NAMES = { cs: "connected speech", swc: "word comprehension", sc: "sentence comprehension", pn: "picture naming", rep: "repetition", read: "reading aloud", ms: "motor speech" };
+// A scored module that can be skipped on clinical judgement. A skipped module counts as 10/10.
+function modCard(S, key, title, rubric, extra, ...items) {
+  const skipped = !!(S.skipped && S.skipped[key]);
+  const tog = h("label", { class: "chk skip" }, h("input", { type: "checkbox", checked: skipped, onchange: (e) => { (S.skipped ||= {})[key] = e.target.checked; if (!e.target.checked) delete S.skipped[key]; touch(); render(); } }), ` Skip this module (clinical judgement). It will be scored as 10/10.`);
+  return sectionShell(title, skipped ? null : rubric, [tog, skipped ? h("div", { class: "notice warn" }, `${MOD_NAMES[key]} skipped: counted as full marks (10/10) in the summary. This raises the QAB overall; the session is flagged.`) : extra], skipped ? null : items);
+}
+
+// ---- stimulus-card layout: "top" = card(s) shown once above the questions; "inline" = a card thumbnail beside each question
+const cardMode = () => localStorageGet("qab.cardMode") || "top";
+function cardModeToggle() {
+  const set = (m) => () => { localStoragePut("qab.cardMode", m); render(); };
+  const cur = cardMode();
+  return h("div", { class: "seg", role: "group", "aria-label": "Card layout" }, h("span", { class: "seglbl" }, "Cards:"),
+    h("button", { class: cur === "top" ? "sel" : "", onclick: set("top") }, "Both at top"),
+    h("button", { class: cur === "inline" ? "sel" : "", onclick: set("inline") }, "One next to each question"));
+}
+const cardImg = (key, cls = "") => h("img", { class: "cardimg " + cls, src: cardSrc(key), alt: "stimulus card", onclick: () => showImage(key) });
+const cardStrip = (...keys) => h("div", { class: "cardstrip" }, keys.map((k) => cardImg(k)));
+
 function rulesBox() {
   return h("details", { class: "rules" }, h("summary", {}, "Administration rules"), h("ul", {}, I.RULES.map((r) => h("li", {}, r))));
 }
@@ -333,7 +382,7 @@ function stepLoc(S) {
       scoreButtons(it.values, cur.score, (v) => { cur.score = v; touch(); render(); }),
       it.follow ? h("div", { class: "follow" }, "If NR/incorrect:", it.follow.map((q, i) => {
         const arr = (S.orient[it.id] ||= []);
-        return h("div", { class: "fq" }, q, h("span", { class: "btns" }, ["yes", "no", "NR"].map((a) => h("button", { class: "sc sm" + (arr[i] === a ? " sel" : ""), onclick: (e) => { arr[i] = a; [...e.currentTarget.parentNode.children].forEach((b) => b.classList.toggle("sel", b === e.currentTarget)); touch(); } }, a))));
+        return h("div", { class: "fq" }, q, h("span", { class: "btns" }, ["yes", "no", "NR"].map((a) => h("button", { class: "sc sm" + (arr[i] === a ? " sel" : ""), onclick: (e) => { arr[i] = arr[i] === a ? undefined : a; [...e.currentTarget.parentNode.children].forEach((b, j) => b.classList.toggle("sel", arr[i] === ["yes", "no", "NR"][j])); touch(); } }, a))));
       })) : null,
       h("div", { class: "ir" }, noteInput(S, S.loc, it.id, "note", it.id === "loc6" || it.id === "loc7" ? "note (e.g. substituted command)" : "response / note")));
   });
@@ -352,8 +401,8 @@ function stepCS(S, form) {
   const toggle = (e) => { if (th) { clearInterval(th); th = null; e.currentTarget.textContent = "Resume conversation timer"; } else { th = setInterval(tick, 1000); e.currentTarget.textContent = "Pause timer"; } };
   const feats = I.CS_FEATURE_DEFS.map((f) => h("div", { class: "item" },
     h("div", { class: "il" }, h("div", { class: "lab" }, f.label), f.sub ? h("div", { class: "hint" }, f.sub) : null),
-    h("div", { class: "btns anchored" }, [0, 1, 2, 3, 4].map((v) => h("button", { class: "sc" + (S.cs[f.id] === v ? " sel" : ""), onclick: (e) => { S.cs[f.id] = v; [...e.currentTarget.parentNode.children].forEach((b, i) => b.classList.toggle("sel", i === v)); touch(); }, title: f.anchors[v] }, h("b", {}, v), h("small", {}, f.anchors[v]))))));
-  return sectionShell("2. Connected speech", I.CS_SCALE_HELP, null,
+    ratingButtons(S.cs, f.id, f.anchors)));
+  return modCard(S, "cs", "2. Connected speech", I.CS_SCALE_HELP, null,
     h("div", { class: "sub-h" }, "Conversation (at least 3 minutes, ideally 5)"),
     h("div", { class: "row wrap" },
       h("select", { onchange: (e) => { info.topic = e.target.value; touch(); } }, h("option", { value: "" }, "Pick a topic…"), I.CS_TOPICS.map((t) => h("option", { value: t, selected: info.topic === t }, t))),
@@ -361,6 +410,7 @@ function stepCS(S, form) {
     h("textarea", { rows: 4, placeholder: "Transcript or notes from the conversation sample", onchange: (e) => { info.sample = e.target.value; touch(); } }, info.sample),
     h("div", { class: "sub-h" }, "Stimulus card 1: 'What is happening here?'",
       h("button", { class: "mini", onclick: () => showImage(`f${form.n}-card1`) }, "Show card")),
+    cardMode() === "top" ? cardStrip(`f${form.n}-card1`) : null,
     h("label", { class: "fld" }, `(a) ${form.card1[0]}`, h("input", { value: info.pic1, onchange: (e) => { info.pic1 = e.target.value; touch(); } })),
     h("label", { class: "fld" }, `(b) ${form.card1[1]}`, h("input", { value: info.pic2, onchange: (e) => { info.pic2 = e.target.value; touch(); } })),
     h("div", { class: "sub-h" }, "If no sample was possible"),
@@ -370,49 +420,70 @@ function stepCS(S, form) {
 }
 
 function simpleSection(S, form, key, title, rubric, values, opts = {}) {
-  return sectionShell(title, rubric, opts.extra, rulesBox(), form[key].map((it) => itemRow(S, it, values, { hint: opts.hint && opts.hint(it), cardBtn: opts.cardBtn && opts.cardBtn(it) })));
+  return modCard(S, key, title, rubric, [opts.top, opts.extra], rulesBox(), form[key].map((it) => itemRow(S, it, values, { hint: opts.hint && opts.hint(it), cardBtn: opts.cardBtn && opts.cardBtn(it), thumb: opts.thumb && opts.thumb(it) })));
 }
 
 function stepSwc(S, form) {
+  const m = cardMode();
+  const k2 = `f${form.n}-card2`, k3 = `f${form.n}-card3`;
   return simpleSection(S, form, "swc", "3. Word comprehension", I.RUBRICS.swc, [0, 1, 3, 4], {
     hint: (it) => `Related foils: ${it.foils}`,
+    top: [cardModeToggle(), m === "top" ? cardStrip(k2, k3) : null],
+    thumb: m === "inline" ? (it) => cardImg(`f${form.n}-${it.card}`, "thumb") : null,
     cardBtn: (it) => h("button", { class: "mini", onclick: () => showImage(`f${form.n}-${it.card}`) }, `Show ${it.card === "card2" ? "card 2" : "card 3"}`),
   });
 }
 function stepSc(S, form) {
   return simpleSection(S, form, "sc", "4. Sentence comprehension", I.RUBRICS.sc, [0, 1, 2, 3, 4], {
     hint: (it) => `Expected: ${it.key === "Y" ? "yes" : "no"}`,
-    extra: h("div", { class: "row" }, h("button", { class: "mini", onclick: () => showImage(`f${form.n}-yesno`) }, "Show yes/no card")),
+    top: cardMode() === "top" ? cardStrip(`f${form.n}-yesno`) : null,
+    extra: h("div", { class: "row" }, h("button", { class: "mini", onclick: () => showImage(`f${form.n}-yesno`) }, "Show yes/no card full screen")),
   });
 }
 function stepPn(S, form) {
   return simpleSection(S, form, "pn", "5. Picture naming", I.RUBRICS.pn, [0, 1, 2, 3, 4], {
-    extra: h("div", { class: "row" }, h("button", { class: "mini", onclick: () => showImage(`f${form.n}-card5`) }, "Show card 5")),
+    top: cardMode() === "top" ? cardStrip(`f${form.n}-card5`) : null,
+    extra: h("div", { class: "row" }, h("button", { class: "mini", onclick: () => showImage(`f${form.n}-card5`) }, "Show card 5 full screen")),
   });
 }
 function stepRep(S, form) { return simpleSection(S, form, "rep", "6. Repetition", I.RUBRICS.rep, [0, 1, 2, 3, 4]); }
 function stepRead(S, form) {
   return simpleSection(S, form, "read", "7. Reading aloud", I.RUBRICS.read, [0, 1, 2, 3, 4], {
-    extra: h("div", { class: "row" }, h("button", { class: "mini", onclick: () => showReading(form) }, "Show reading card")),
+    top: cardMode() === "top" ? cardStrip(`f${form.n}-read`) : null,
+    extra: h("div", { class: "row" }, h("button", { class: "mini", onclick: () => showImage(`f${form.n}-read`) }, "Show reading card full screen")),
   });
 }
 
 function stepMs(S) {
   const defs = I.MOTOR_DEFS.map((d) => h("div", { class: "item" },
     h("div", { class: "il" }, h("div", { class: "lab" }, d.label), h("div", { class: "hint" }, d.sub)),
-    h("div", { class: "btns anchored" }, [0, 1, 2, 3, 4].map((v) => h("button", { class: "sc" + (S.ms[d.id] === v ? " sel" : ""), onclick: (e) => { S.ms[d.id] = v; [...e.currentTarget.parentNode.children].forEach((b, i) => b.classList.toggle("sel", i === v)); touch(); } }, h("b", {}, v), h("small", {}, ["severe", "marked", "moderate", "mild", "normal"][v]))))));
-  return sectionShell("8. Motor speech", "Ask for (a), (c), (d) as quickly as possible; hold the vowel in (b) as long as possible (up to 15 s); counting at normal rate. Rate dysarthria and apraxia based on the whole evaluation.", null,
+    ratingButtons(S.ms, d.id, ["severe", "marked", "moderate", "mild", "normal"])));
+  return modCard(S, "ms", "8. Motor speech", "Ask for (a), (c), (d) as quickly as possible; hold the vowel in (b) as long as possible (up to 15 s); counting at normal rate. Rate dysarthria and apraxia based on the whole evaluation.", null,
     I.MOTOR_TASKS.map((t, i) => h("div", { class: "item" }, h("div", { class: "il" }, h("div", { class: "lab" }, t)), h("div", { class: "ir" }, noteInput(S, S.msNotes, "t" + i, "text", "observation")))),
     h("div", { class: "sub-h" }, "Ratings"), defs);
 }
 
 // ---------------------------------------------------------------- SUMMARY
+const RAW_KEY = { WC: "WC", SC: "SC", Rep: "Rep", Read: "Read", SMP: "SMP" };
+
+function aboutScoring() {
+  return h("details", { class: "rules" }, h("summary", {}, "How the scores and cutoff are worked out"),
+    h("ul", {},
+      h("li", {}, "Each subtest is converted to a 0-10 scale: word comprehension and sentence comprehension are corrected for chance (guessing earns no credit), naming, repetition and reading are the item total out of 24, and motor speech is the apraxia rating out of 4."),
+      h("li", {}, "Word finding and grammatical construction are weighted composites of the naming total and the connected-speech ratings. The QAB overall is a weighted average of all measures (comprehension 18% each, word finding and grammar 14% each, the rest 8% or 2%)."),
+      h("li", {}, `The aphasia cutoff (${APHASIA_CUTOFF}) was chosen from a ROC analysis in the original validation sample (sensitivity 0.91, specificity 0.95). It applies to the QAB overall only.`),
+      h("li", {}, "The published scoring uses no age, education or other adjustment: the same cutoff applies to every participant, so no patient characteristics are needed. The validation sample was adults with post-stroke aphasia and healthy controls (mean age about 53-64 per group), so interpret scores outside that population with care."),
+      h("li", {}, "Marked or severe dysarthria can lower scores without aphasia, so a below-cutoff score in that case is flagged and not clearly interpretable."),
+      h("li", {}, "A no-response (NR) counts as a chance-level answer on the comprehension items and 0 elsewhere. A skipped module is counted as 10/10 and flagged.")));
+}
+
 function stepSummary(S, form) {
-  const { measures: m, missing, flags } = computeSummary(S);
+  const { measures: m, missing, flags, skipped } = computeSummary(S);
+  const raw = rawPoints(S);
   const complete = Object.values(m).every((v) => v != null);
   const bars = I.MEASURES.map(([k, label]) => h("div", { class: "bar" + (k === "QAB" ? " main" : "") },
     h("div", { class: "bl" }, label), h("div", { class: "bt" }, h("div", { class: "bf", style: `width:${m[k] == null ? 0 : m[k] * 10}%` }), k === "QAB" ? h("div", { class: "cut", style: `left:${APHASIA_CUTOFF * 10}%`, title: "cutoff 8.9" }) : null),
-    h("div", { class: "bv" }, fmt(m[k]))));
+    h("div", { class: "bv" }, fmt(m[k]), h("small", {}, " / 10"), RAW_KEY[k] && raw[RAW_KEY[k]] ? h("div", { class: "raw" }, `${raw[RAW_KEY[k]].got} / ${raw[RAW_KEY[k]].max} pts`) : null)));
   const prog = progress(S, form);
   const gaps = Object.entries(prog).filter(([, p]) => p.done < p.total).map(([k, p]) => `${STEPS.find((s) => s[0] === k)[1]} (${p.done}/${p.total})`);
   const interp = m.QAB == null ? null : h("div", { class: "interp" + (flags.includes("below-cutoff") ? " below" : "") },
@@ -420,13 +491,15 @@ function stepSummary(S, form) {
     flags.includes("below-cutoff-dysarthria-caveat") ? h("div", { class: "warn-txt" }, "Caution: marked or severe dysarthria was rated. In the validation work, scores in this range could not be taken as indicative of aphasia when dysarthria was marked or severe.") : null,
     h("div", { class: "muted small" }, "Research and clinical-support tool. Not a diagnosis."));
   return h("section", { class: "card" }, h("h2", {}, "Summary"),
+    skipped.length ? h("div", { class: "notice warn" }, "Skipped, counted as 10/10: ", skipped.map((k) => MOD_NAMES[k]).join(", "), ". The overall score is higher than it would be if these were administered.") : null,
     !complete ? h("div", { class: "notice warn" }, "Some scores can't be calculated yet. Missing input: ", gaps.length ? gaps.join(", ") : "see subtests", ". Measures are never estimated; they stay blank until complete.") : null,
     h("div", { class: "bars" }, bars), interp,
     h("div", { class: "row wrap noprint" },
       S.status !== "complete" ? h("button", { class: "primary", onclick: async () => { S.status = "complete"; S.log.push({ t: new Date().toISOString(), a: "marked complete" }); touch(); await flush(); render(); } }, "Mark session complete")
         : h("button", { onclick: () => { S.status = "in-progress"; S._editLogged = true; S.log.push({ t: new Date().toISOString(), a: "reopened" }); touch(); render(); } }, "Reopen"),
       h("button", { onclick: () => window.print() }, "Print / save as PDF"),
-      h("button", { onclick: () => download(`qab-${S.participant}-${S.date}.json`, JSON.stringify(S, null, 2), "application/json") }, "Export session (JSON)")),
+      h("button", { onclick: () => exportSessions([S], `qab-${S.participant}-${S.date}.csv`) }, "Export this session (CSV)")),
+    aboutScoring(),
     h("h3", {}, "Full record"), recordTable(S, form),
     h("p", { class: "muted small" }, `Scoring engine ${SCORING_VERSION}. Summary scores are recomputed from the item scores each time they are shown.`));
 }
@@ -436,11 +509,13 @@ function recordTable(S, form) {
   const sect = (title) => rows.push(h("tr", { class: "sect" }, h("td", { colspan: 3 }, title)));
   const add = (label, r) => rows.push(h("tr", {}, h("td", {}, label), h("td", {}, r && r.score != null ? `${r.score}${r.nr ? " (NR)" : ""}${r.tag ? " " + r.tag : ""}` : "—"), h("td", {}, (r && r.text) || "")));
   if (!S.skipLoc) { sect("1 Level of consciousness"); I.LOC.forEach((x) => add(x.label, { score: S.loc[x.id]?.score, text: S.loc[x.id]?.note })); }
-  sect("2 Connected speech"); I.CS_FEATURE_DEFS.forEach((f) => add(f.label, { score: S.cs[f.id] }));
+  const sk = (k) => S.skipped && S.skipped[k];
+  const skipRow = () => rows.push(h("tr", {}, h("td", { colspan: 3 }, "Skipped (counted as 10/10)")));
+  sect("2 Connected speech" + (sk("cs") ? " (skipped)" : "")); sk("cs") ? skipRow() : I.CS_FEATURE_DEFS.forEach((f) => add(f.label, { score: S.cs[f.id] }));
   for (const [k, t] of [["swc", "3 Word comprehension"], ["sc", "4 Sentence comprehension"], ["pn", "5 Picture naming"], ["rep", "6 Repetition"], ["read", "7 Reading"]]) {
-    sect(t); form[k].forEach((it) => add(it.label, S.responses[it.id]));
+    sect(t); sk(k) ? skipRow() : form[k].forEach((it) => add(it.label, S.responses[it.id]));
   }
-  sect("8 Motor speech"); I.MOTOR_DEFS.forEach((d) => add(d.label, { score: S.ms[d.id] }));
+  sect("8 Motor speech"); sk("ms") ? skipRow() : I.MOTOR_DEFS.forEach((d) => add(d.label, { score: S.ms[d.id] }));
   const meta = h("p", { class: "muted small" }, `Participant ${S.participant} · Form ${S.form} · Session ${S.sessionNo} · ${S.date} ${S.time} · Examiner: ${S.examiner || "—"}${S.scoredBy ? " · Scored by: " + S.scoredBy : ""} · ${S.location || ""}`);
   return h("div", {}, meta, h("table", { class: "tbl rec" }, h("tbody", {}, rows)), S.notes ? h("p", {}, h("b", {}, "Notes: "), S.notes) : null);
 }
@@ -450,48 +525,52 @@ function download(name, text, type) {
   const url = URL.createObjectURL(new Blob([text], { type }));
   const a = h("a", { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
-async function markBackup() { state.lastBackup = new Date().toISOString(); await db.setMeta("lastBackup", state.lastBackup); }
-async function exportAllJSON() {
-  download(`qab-backup-${today()}.json`, JSON.stringify({ app: "qab-local", version: APP_VERSION, exportedAt: new Date().toISOString(), sessions: state.sessions }, null, 2), "application/json");
-  await markBackup(); render();
+async function markBackup(list) {
+  const now = new Date().toISOString();
+  for (const x of list) state.backedUp[x.id] = now;
+  state.lastBackup = now;
+  await db.setMeta("lastBackup", now); await db.setMeta("backedUp", state.backedUp);
 }
-function csvCell(v) { const s = v == null ? "" : String(v); return /[",\n\r\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }
-function exportCSV() {
-  const cols = ["Participant", "Date", "Time", "Form", "Session", "Examiner", "Scored by", "Status", "WC", "SC", "WF", "GC", "SMP", "Rep", "Read", "QAB"];
-  const itemCols = [];
-  for (const [p, n] of [["swc", 8], ["sc", 12], ["pn", 6], ["rep", 6], ["read", 6]]) for (let i = 1; i <= n; i++) itemCols.push([`${p}_${i}`, `${p}${i}`]);
-  const out = [[...cols, ...itemCols.flatMap(([c]) => [`${c}_response`, c]), ...CS_FEATURES.map((f) => "cs_" + f), "ms_dysarthria", "ms_apraxia_of_speech"].map(csvCell).join(",")];
-  for (const S of state.sessions) {
-    const { measures: m } = computeSummary(S);
-    const sc = (r) => (r && r.score != null ? `${r.score}${r.nr ? "nr" : r.tag || ""}` : "");
-    out.push([S.participant, S.date, S.time, S.form, S.sessionNo, S.examiner, S.scoredBy, S.status,
-      ...["WC", "SC", "WF", "GC", "SMP", "Rep", "Read", "QAB"].map((k) => (m[k] == null ? "" : m[k].toFixed(2))),
-      ...itemCols.flatMap(([c, id]) => [S.responses[id]?.text || "", sc(S.responses[id])]),
-      ...CS_FEATURES.map((f) => S.cs[f] ?? ""), S.ms.dysarthria ?? "", S.ms.apraxia ?? ""].map(csvCell).join(","));
-  }
-  download(`qab-export-${today()}.csv`, "﻿" + out.join("\r\n"), "text/csv");
+async function exportSessions(list, name) {
+  if (!list.length) return;
+  await flush();
+  download(name || `qab-${list.length === 1 ? list[0].participant + "-" + list[0].date : "selected-" + today()}.csv`, toCSV(list), "text/csv");
+  await markBackup(list); render();
 }
-async function importJSON(e) {
+async function importFile(e) {
   const file = e.target.files[0]; if (!file) return;
   try {
-    const data = JSON.parse(await file.text());
-    const list = Array.isArray(data.sessions) ? data.sessions : data.id ? [data] : null;
-    if (!list || !list.every((s) => s.id && s.participant && s.responses)) throw new Error("Not a QAB backup file");
+    const text = await file.text();
+    const t = text.replace(/^\uFEFF/, "").trimStart();
+    let list;
+    if (t[0] === "{" || t[0] === "[") { // older JSON backups still import
+      const data = JSON.parse(t);
+      list = Array.isArray(data.sessions) ? data.sessions : Array.isArray(data) ? data : data.id ? [data] : null;
+      if (!list || !list.every((x) => x.id && x.participant && x.responses)) throw new Error("This JSON file is not a QAB backup");
+    } else list = sessionsFromCSV(text);
+    if (!list.length) throw new Error("No sessions found in the file");
     let added = 0, updated = 0;
-    for (const s of list) {
-      const ex = state.sessions.find((x) => x.id === s.id);
-      if (ex && (ex.updatedAt || "") >= (s.updatedAt || "")) continue;
-      await db.saveSession(s); ex ? updated++ : added++;
+    for (const x of list) {
+      const ex = state.sessions.find((y) => y.id === x.id);
+      if (ex && (ex.updatedAt || "") >= (x.updatedAt || "")) continue;
+      await db.saveSession(x, { keepStamp: true });
+      ex ? updated++ : added++;
     }
     state.sessions = await db.allSessions();
-    state.notice = `Imported: ${added} new, ${updated} updated.`;
+    state.notice = `Imported ${list.length} session${list.length === 1 ? "" : "s"}: ${added} new, ${updated} updated, ${list.length - added - updated} already up to date.`;
   } catch (err) { state.notice = "Import failed: " + err.message; }
+  e.target.value = "";
   render();
+}
+function storageLine() {
+  if (state.storageProtected === true) return "Storage: protected. The browser has agreed not to clear this app's data automatically.";
+  if (state.storageProtected === false) return "Storage: not marked as protected, so the browser may clear it if the device is low on space or you clear site data. Installing to the iPad home screen and backing up regularly is the safe route.";
+  return "";
 }
 async function wipe() {
   if (!confirm("Erase ALL sessions on this device? This cannot be undone. Export a backup first if you need one.")) return;
   if (!confirm("Really erase everything?")) return;
-  await db.wipeAll(); state.sessions = []; state.lastBackup = null; state.notice = "All local data erased."; render();
+  await db.wipeAll(); state.sessions = []; state.lastBackup = null; state.backedUp = {}; state.sel.clear(); state.notice = "All local data erased."; render();
 }
 
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -502,7 +581,10 @@ function localStoragePut(k, v) { try { localStorage.setItem(k, v); } catch { /* 
   state.persistent = await db.init();
   state.sessions = await db.allSessions();
   state.lastBackup = (await db.getMeta("lastBackup")) || null;
-  try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch { /* ignore */ }
+  state.backedUp = (await db.getMeta("backedUp")) || {};
+  try {
+    if (navigator.storage && navigator.storage.persist) state.storageProtected = (await navigator.storage.persisted()) || (await navigator.storage.persist());
+  } catch { /* ignore */ }
   if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("sw.js").catch(() => {});
   render();
 })();

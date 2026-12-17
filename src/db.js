@@ -38,8 +38,8 @@ function tx(db, store, mode, fn) {
 
 export async function init() { await open(); return persistent; }
 
-export async function saveSession(s) {
-  s.updatedAt = new Date().toISOString();
+export async function saveSession(s, { keepStamp = false } = {}) {
+  if (!keepStamp || !s.updatedAt) s.updatedAt = new Date().toISOString();
   const db = await open();
   if (!db) { memory.set(s.id, structuredClone(s)); return; }
   await tx(db, STORE, "readwrite", (st) => st.put(JSON.parse(JSON.stringify(s))));

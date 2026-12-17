@@ -44,10 +44,24 @@ const num = (v) => (v == null || Number.isNaN(v) ? null : v);
  * @returns {{measures: Object, missing: Object, flags: string[]}}
  *   measures.X is a number 0..10 or null if its inputs are incomplete.
  */
+export const MODULES = ["cs", "swc", "sc", "pn", "rep", "read", "ms"];
+
+/** Apply "skipped module" overrides: a skipped module is counted as perfect (see computeSummary). */
+export function effectiveInputs(s) {
+  const skipped = MODULES.filter((m) => s.skipped && s.skipped[m]);
+  const R = { ...(s.responses || {}) };
+  const cs = { ...(s.cs || {}) };
+  const ms = { ...(s.ms || {}) };
+  for (const m of skipped) {
+    if (ITEM_IDS[m]) for (const id of ITEM_IDS[m]) R[id] = { score: 4 };
+    if (m === "cs") for (const f of CS_FEATURES) cs[f] = 4;
+    if (m === "ms") { ms.apraxia = 4; ms.dysarthria = 4; }
+  }
+  return { R, cs, ms, skipped };
+}
+
 export function computeSummary(s) {
-  const R = s.responses || {};
-  const cs = s.cs || {};
-  const ms = s.ms || {};
+  const { R, cs, ms, skipped } = effectiveInputs(s);
   const missing = {};
   const need = (key, ok) => { if (!ok) missing[key] = true; return ok; };
 
@@ -100,13 +114,26 @@ export function computeSummary(s) {
   for (const k of Object.keys(m)) need(k, m[k] != null);
 
   const flags = [];
+  if (skipped.length) flags.push("skipped-modules");
   if (m.QAB != null) {
     if (m.QAB < APHASIA_CUTOFF) {
       flags.push("below-cutoff");
       if (num(ms.dysarthria) != null && ms.dysarthria <= 1) flags.push("below-cutoff-dysarthria-caveat");
     }
   }
-  return { measures: m, missing, flags };
+  return { measures: m, missing, flags, skipped };
+}
+
+/** Raw item points behind each measure, e.g. {WC: {got: 28, max: 32}}. null when items are unanswered. */
+export function rawPoints(s) {
+  const { R, ms } = effectiveInputs(s);
+  const t = (ids, nr) => total(R, ids, nr);
+  const mk = (got, max) => (got == null ? null : { got, max });
+  return {
+    WC: mk(t(ITEM_IDS.swc, 1), 32), SC: mk(t(ITEM_IDS.sc, 2), 48), Naming: mk(t(ITEM_IDS.pn, 0), 24),
+    Rep: mk(t(ITEM_IDS.rep, 0), 24), Read: mk(t(ITEM_IDS.read, 0), 24),
+    SMP: mk(num(ms.apraxia), 4),
+  };
 }
 
 // ---------- helpers for the app and for dataset testing ----------
